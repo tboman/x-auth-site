@@ -1,0 +1,1221 @@
+openapi: 3.1.0
+info:
+  title: X-Auth Intent Flow API
+  version: "0.1.0"
+  x-api-version: "2026-12-10"
+  summary: Hold a sensitive action in temporary encrypted storage while it is drafted, seal it, approve that exact version, and return the authoritative payload to execute.
+  description: |
+    **Intent flow protection.** An *intent* is one sensitive action under construction
+    (`payment.send`, `payee.add`, `agent.plan.execute`). X-Auth stores it, encrypted and TTL-bound,
+    while it is drafted. Every edit is an immutable, attributed version. **Seal** freezes a version
+    and returns a decision (`allow` / `challenge` / `approve` / `block` / `advisory`). **Consume**
+    burns the single-use grant and returns the sealed payload, and the app executes *that* payload,
+    never what a client re-submits. The payload is then purged by crypto-shredding. A signed,
+    payload-free receipt remains.
+
+    Prose contract: `docs/intent-flow-protection-spec.md`. Step-up challenges, `POST /v1/gate`
+    (a one-shot intent) and the JWKS are defined in `step-up-gate-openapi.yaml` and referenced here.
+
+    **Version binding.** Grants and approvals carry `intent_id` + `intent_ver` + `act`, where
+    `act = base64url(sha256(JCS({type, bind-fields of the sealed version})))` (RFC 8785).
+    Any edit after a seal creates a new version and voids outstanding grants and approvals.
+
+    **Concurrency.** Intent responses carry `ETag: "v<version>"`. Send `If-Match` on `PATCH` and
+    `expected_version` on `seal`. A stale value returns `412 version_conflict`.
+
+    **Fail mode.** If the API is unreachable, SDKs honor `fail_mode`. `open`: seal/consume resolve
+    `degraded` and the app executes from its own copy (the tamper guarantee is lost for that intent,
+    and the receipt is marked `degraded`). `closed`: an error is surfaced.
+  contact:
+    name: XentraNET
+    url: https://x-auth.com
+  license:
+    name: Proprietary
+
+servers:
+  - url: https://api.x-auth.com
+    description: Production
+  - url: https://api.x-auth.com
+    description: Test mode (use sk_test_ keys; client tokens inherit the mode)
+
+security:
+  - SecretKey: []
+
+tags:
+  - name: Intent types
+    description: Per-type field policy, display template, TTLs, decision mode and approval rules.
+  - name: Intents
+    description: Create, edit, read, cancel and purge drafts held in the intent vault.
+  - name: Seal & consume
+    description: Freeze a version and get a decision; burn the grant and receive the authoritative payload.
+  - name: Approvals
+    description: Version-bound, separation-of-duties approvals by a second party.
+  - name: Receipts
+    description: Signed, payload-free audit record that survives the purge.
+
+paths:
+  /v1/intent-types:
+    get:
+      tags: [Intent types]
+      operationId: listIntentTypes
+      summary: List configured intent types.
+      parameters:
+        - $ref: '#/components/parameters/ApiVersion'
+      responses:
+        '200':
+          description: All intent types for the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/IntentType' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/intent-types/{type}:
+    parameters:
+      - $ref: '#/components/parameters/IntentTypeName'
+      - $ref: '#/components/parameters/ApiVersion'
+    get:
+      tags: [Intent types]
+      operationId: getIntentType
+      summary: Retrieve one intent type.
+      responses:
+        '200':
+          description: The intent type.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntentType' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Intent types]
+      operationId: putIntentType
+      summary: Create or replace an intent type's configuration.
+      description: |
+        Replaces the whole configuration and increments `config_version`. Intents already in flight
+        keep the configuration they were created under (recorded as `config_version` on the intent).
+        Fields not declared here are rejected on create/patch (`field_not_in_policy`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IntentTypeInput' }
+            examples:
+              paymentSend:
+                summary: A payment with a high-value approval rule
+                value:
+                  fields:
+                    amount:      { type: integer, format: money_minor, bind: true, display: true, required: true, label: Amount }
+                    currency:    { type: string, format: currency, bind: true, display: true, required: true }
+                    destination: { type: string, format: account_ref, bind: true, display: true, sensitive: true, required: true, label: Payee account }
+                    payee_name:  { type: string, display: true, label: Payee }
+                    reference:   { type: string, bind: true, display: true, label: Reference }
+                  display_template: "Send {amount|money:currency} to {payee_name} ({destination})"
+                  mode: enforce
+                  min_acr: "urn:x-auth:acr:l2"
+                  policy: 'payload.amount > 1000000 || signals.destination_changed_after_amount'
+                  approval: { approvers: ["role:finance_admin"], required: 1, allow_self: false }
+                  ttl: { idle: 1800, absolute: 86400, sealed: 900, grant: 300, payload_purge_after: 0 }
+                  receipt_retention_days: 90
+      responses:
+        '200':
+          description: The stored intent type.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntentType' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/intents:
+    post:
+      tags: [Intents]
+      operationId: createIntent
+      summary: Create a draft intent (version 1).
+      description: |
+        Validates `payload` against the type's field policy (partial payloads are fine while
+        drafting; `required` is enforced at seal). With `options.client_token: true` the response
+        includes an intent-scoped browser token (`its_…`) that can read, patch and cancel this
+        draft only. It can never seal, consume or reveal.
+      security:
+        - SecretKey: []
+        - AgentToken: []
+      parameters:
+        - $ref: '#/components/parameters/ApiVersion'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IntentCreateRequest' }
+            examples:
+              payment:
+                value:
+                  type: payment.send
+                  user: { id: usr_abc, phone: "+15551234567" }
+                  payload: { amount: 4200, currency: USD }
+                  context: { ip: 203.0.113.5, user_agent: "Mozilla/5.0 …", device_token: dvc_1a2b }
+                  options: { idle_ttl: 1800, absolute_ttl: 86400, client_token: true }
+                  metadata: { order_id: ord_987 }
+      responses:
+        '201':
+          description: Draft created.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Intent' }
+              examples:
+                created:
+                  value:
+                    id: int_Q7x
+                    type: payment.send
+                    status: drafting
+                    version: 1
+                    hash: "sha256-b64u:3q2-7w"
+                    sub: usr_abc
+                    payload: { amount: 4200, currency: USD }
+                    redacted: []
+                    display: "Send $42.00 to …"
+                    config_version: 3
+                    created_at: "2026-12-10T10:00:00Z"
+                    updated_at: "2026-12-10T10:00:00Z"
+                    expires_at: "2026-12-10T10:30:00Z"
+                    payload_purged: false
+                    degraded: false
+                    metadata: { order_id: ord_987 }
+                    client_token: its_k2Jx
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '5XX': { $ref: '#/components/responses/ApiError' }
+    get:
+      tags: [Intents]
+      operationId: listIntents
+      summary: List intents (newest first, cursor-paginated). Payloads are not included.
+      parameters:
+        - $ref: '#/components/parameters/ApiVersion'
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/IntentStatus' } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: sub, in: query, schema: { type: string }, description: Filter by user id. }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: A page of intent summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/IntentSummary' }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/intents/{intent_id}:
+    parameters:
+      - $ref: '#/components/parameters/IntentId'
+      - $ref: '#/components/parameters/ApiVersion'
+    get:
+      tags: [Intents]
+      operationId: getIntent
+      summary: Read the current version.
+      description: |
+        `sensitive` fields are redacted (`"•••• 9f2"`) and listed in `redacted`. A secret-key caller
+        may pass `reveal` to receive them in clear; each reveal is written to the intent log and
+        surfaces as the `reveal_before_seal` build signal while drafting. `grant` is returned only
+        to secret-key callers while `status` is `granted`.
+      security:
+        - SecretKey: []
+        - ClientToken: []
+        - AgentToken: []
+      parameters:
+        - name: reveal
+          in: query
+          required: false
+          style: form
+          explode: false
+          schema: { type: array, items: { type: string } }
+          description: Comma-separated field paths to return unredacted. Secret key only, otherwise 403.
+      responses:
+        '200':
+          description: The intent.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Intent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+    patch:
+      tags: [Intents]
+      operationId: patchIntent
+      summary: Edit the draft. Creates version n+1.
+      description: |
+        Two body formats:
+        - `application/merge-patch+json`: the body *is* an RFC 7396 merge patch of the payload.
+        - `application/vnd.x-auth.intent-patch+json`: an envelope `{ patch, telemetry }` that adds
+          browser build telemetry (used by the browser SDK).
+
+        Editing a `sealed` or `granted` intent is allowed: it returns the intent to `drafting` and
+        voids outstanding challenges, approvals and grants (listed in `voided`). Terminal intents
+        return `409 intent_terminal`.
+      security:
+        - SecretKey: []
+        - ClientToken: []
+        - AgentToken: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"v3"' }
+          description: The ETag of the version this edit is based on.
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              type: object
+              additionalProperties: true
+            examples:
+              addPayee:
+                value: { destination: acct_9f2, payee_name: Acme Payroll, reference: Invoice 1182 }
+          application/vnd.x-auth.intent-patch+json:
+            schema: { $ref: '#/components/schemas/IntentPatchEnvelope' }
+            examples:
+              withTelemetry:
+                value:
+                  patch: { destination: acct_9f2 }
+                  telemetry:
+                    device_token: dvc_1a2b
+                    fields:
+                      destination: { input: pasted, focus_ms: 1400, edits: 1 }
+      responses:
+        '200':
+          description: New version stored.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntentPatchResponse' }
+              examples:
+                edited:
+                  value: { id: int_Q7x, status: drafting, version: 4, hash: "sha256-b64u:9fKq", voided: null }
+                editAfterSeal:
+                  value:
+                    id: int_Q7x
+                    status: drafting
+                    version: 5
+                    hash: "sha256-b64u:L0pz"
+                    voided: { challenge_ids: [], approval_ids: [apr_2Ws], grant_ids: [] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+    delete:
+      tags: [Intents]
+      operationId: purgeIntent
+      summary: Purge the payload now (any state). The receipt remains.
+      description: |
+        Deletes all payload versions and the field-level log and destroys the intent's data key
+        (crypto-shredding). A non-terminal intent becomes `cancelled`. Use for user-initiated erasure.
+      responses:
+        '200':
+          description: Purged.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntentSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/intents/{intent_id}/versions:
+    get:
+      tags: [Intents]
+      operationId: listIntentVersions
+      summary: The intent log. A hash-chained record of versions and events, with field paths only and never values.
+      security:
+        - SecretKey: []
+        - AgentToken: []
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApiVersion'
+      responses:
+        '200':
+          description: Log entries, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/IntentLogEntry' }
+              examples:
+                log:
+                  value:
+                    data:
+                      - { kind: create, version: 1, hash: "sha256-b64u:3q2-7w", prev_hash: null, actor: "user:usr_abc", source: server, changed: [amount, currency], at: "2026-12-10T10:00:00Z" }
+                      - { kind: patch, version: 2, hash: "sha256-b64u:Aa1", prev_hash: "sha256-b64u:3q2-7w", actor: "user:usr_abc", source: browser, changed: [destination], at: "2026-12-10T10:01:10Z" }
+                      - { kind: reveal, version: 2, actor: "staff:stf_9", source: server, changed: [destination], at: "2026-12-10T10:02:00Z" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/intents/{intent_id}/seal:
+    post:
+      tags: [Seal & consume]
+      operationId: sealIntent
+      summary: Freeze a version, compute `act`, and return a decision.
+      description: |
+        Enforces `required` fields, rejects payloads containing card numbers (`pan_not_allowed`),
+        scores risk (advice + build signals) and evaluates the type's policy.
+        - `allow`: a version-bound grant is included.
+        - `challenge`: the creator must step up (hosted `hosted_url`, or headless material completed
+          through `POST /v1/challenges/{id}/verify`, which returns the grant).
+        - `approve`: a second party must approve via the `approval`. When satisfied the intent becomes
+          `granted`; fetch the grant with `GET /v1/intents/{id}` or wait for the `intent.granted` webhook.
+        - `block`: over the hard threshold; the intent becomes `blocked` (terminal).
+        - `advisory`: the type is in advisory mode. A grant is always issued, with `recommended`
+          showing what enforce mode would have done.
+      security:
+        - SecretKey: []
+        - AgentToken: []
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApiVersion'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SealRequest' }
+            examples:
+              hosted:
+                value:
+                  expected_version: 4
+                  options: { allowed_methods: [passkey, sms_otp], return_url: "https://app.example.com/pay/confirm", grant_ttl: 300 }
+      responses:
+        '200':
+          description: A decision. Discriminated on `decision`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SealResponse' }
+              examples:
+                allow:
+                  value: { decision: allow, version: 4, act: "sha256-b64u:Xy9", risk: { score: 12, level: low, signals: [known_device] }, grant: eyJhbGciOiJFUzI1NiJ9.x.y, grant_id: grt_7hQ }
+                challenge:
+                  value:
+                    decision: challenge
+                    version: 4
+                    act: "sha256-b64u:Xy9"
+                    risk: { score: 74, level: high, signals: [new_device, destination_pasted] }
+                    challenge: { id: chl_Kd3, methods: [passkey, sms_otp], hosted_url: "https://step.x-auth.com/c/chl_Kd3", expires_at: "2026-12-10T10:15:00Z" }
+                approve:
+                  value:
+                    decision: approve
+                    version: 4
+                    act: "sha256-b64u:Xy9"
+                    risk: { score: 81, level: high, signals: [destination_changed_after_amount, multi_device_edit] }
+                    approval: { id: apr_2Ws, intent_id: int_Q7x, version: 4, status: pending, required: 1, received: 0, approvers: ["role:finance_admin"], decisions: [], hosted_url: "https://step.x-auth.com/a/apr_2Ws", expires_at: "2026-12-10T10:15:00Z" }
+                block:
+                  value: { decision: block, version: 4, act: "sha256-b64u:Xy9", risk: { score: 96, level: critical, signals: [impossible_travel] }, reason: risk_threshold_exceeded }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '5XX': { $ref: '#/components/responses/ApiError' }
+
+  /v1/intents/{intent_id}/approvals/{approval_id}:
+    get:
+      tags: [Approvals]
+      operationId: getApproval
+      summary: Approval status.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApprovalId'
+        - $ref: '#/components/parameters/ApiVersion'
+      responses:
+        '200':
+          description: The approval.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Approval' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/intents/{intent_id}/approvals/{approval_id}/decide:
+    post:
+      tags: [Approvals]
+      operationId: decideApproval
+      summary: Record an approver's decision (headless alternative to the hosted approval page).
+      description: |
+        Your server asserts the approver's identity and roles (secret key = trusted caller).
+        X-Auth enforces separation of duties (the creator cannot approve unless `allow_self`),
+        version binding (`version` must equal the sealed version, otherwise `409 approval_void`)
+        and the approver's step-up. An `approve` usually returns `challenge` first. The decision is
+        recorded automatically when that challenge completes. `reject` is recorded immediately and
+        does not require step-up.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApprovalId'
+        - $ref: '#/components/parameters/ApiVersion'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApprovalDecideRequest' }
+            examples:
+              approve:
+                value:
+                  approver: { id: usr_fin1, phone: "+15557654321", roles: [finance_admin] }
+                  decision: approve
+                  version: 4
+                  options: { allowed_methods: [passkey] }
+      responses:
+        '200':
+          description: Either the approver must step up, or the decision was recorded.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApprovalDecideResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/intents/{intent_id}/consume:
+    post:
+      tags: [Seal & consume]
+      operationId: consumeIntent
+      summary: Burn the grant and receive the sealed payload to execute.
+      description: |
+        **Execute from the returned `payload`.** It is the sealed version, not anything a client
+        posted. Single-use: a second call returns `409 grant_consumed`. A grant for an older version
+        returns `409 version_mismatch`. On success the intent is `consumed` and its payload is
+        scheduled for purge after `ttl.payload_purge_after`.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConsumeRequest' }
+            examples:
+              consume:
+                value: { grant: eyJhbGciOiJFUzI1NiJ9.x.y }
+      responses:
+        '200':
+          description: Consumed. Execute from `payload`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsumeResponse' }
+              examples:
+                consumed:
+                  value:
+                    status: consumed
+                    intent_id: int_Q7x
+                    type: payment.send
+                    version: 4
+                    act: "sha256-b64u:Xy9"
+                    payload: { amount: 4200, currency: USD, destination: acct_9f2, payee_name: Acme Payroll, reference: Invoice 1182 }
+                    sub: usr_abc
+                    acr: "urn:x-auth:acr:l3"
+                    amr: [passkey]
+                    approvals: [ { by: usr_fin1, decision: approve, acr: "urn:x-auth:acr:l3", amr: [passkey], at: "2026-12-10T10:09:30Z" } ]
+                    receipt: eyJhbGciOiJFUzI1NiJ9.r.s
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '5XX': { $ref: '#/components/responses/ApiError' }
+
+  /v1/intents/{intent_id}/cancel:
+    post:
+      tags: [Intents]
+      operationId: cancelIntent
+      summary: Abandon a non-terminal intent; schedules the payload purge.
+      security:
+        - SecretKey: []
+        - ClientToken: []
+        - AgentToken: []
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApiVersion'
+      responses:
+        '200':
+          description: Cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntentSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/intents/{intent_id}/receipt:
+    get:
+      tags: [Receipts]
+      operationId: getIntentReceipt
+      summary: Signed, payload-free receipt. Available for any terminal intent until `receipt_retention_days`.
+      description: Verify `receipt` locally against the JWKS (`/.well-known/jwks.json`, defined in the gate spec).
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+        - $ref: '#/components/parameters/ApiVersion'
+      responses:
+        '200':
+          description: The receipt JWT and its decoded claims.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt, claims]
+                properties:
+                  receipt: { type: string, description: "ES256 JWT, `typ` = `x-auth-intent-receipt+jwt`." }
+                  claims: { $ref: '#/components/schemas/ReceiptClaims' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Intent is not terminal yet (`intent_not_terminal`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+webhooks:
+  intentEvent:
+    post:
+      operationId: onIntentEvent
+      summary: Lifecycle events. Ids, versions and hashes only, never payload values.
+      description: |
+        Signed with `X-Auth-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`,
+        exactly like gate webhooks. Return 2xx within 5s or we retry with backoff.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IntentWebhookEvent' }
+            example:
+              id: evt_3Lm
+              type: intent.granted
+              created: "2026-12-10T10:09:31Z"
+              data: { intent_id: int_Q7x, intent_type: payment.send, version: 4, act: "sha256-b64u:Xy9", sub: usr_abc, approval_id: apr_2Ws, grant_id: grt_8Vb }
+      responses:
+        '200':
+          description: Acknowledged.
+
+components:
+  securitySchemes:
+    SecretKey:
+      type: http
+      scheme: bearer
+      bearerFormat: sk_live_ / sk_test_
+      description: Server-side secret key. Full access. Never expose in a browser.
+    ClientToken:
+      type: http
+      scheme: bearer
+      bearerFormat: its_
+      description: |
+        Intent-scoped browser token returned by `createIntent` when `options.client_token` is true.
+        Can read (redacted), patch and cancel that one intent. It cannot seal, consume, reveal,
+        purge or read the log. It expires with the intent.
+    AgentToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT (broker-issued)
+      description: |
+        Access token issued by the X-Auth MCP broker to an agent. Scoped to intents that agent
+        created. Edits are attributed `agent:<id>`. It can seal (the decision for agent-built intents
+        is typically `approve`) but cannot consume, reveal or decide approvals.
+
+  headers:
+    ETag:
+      description: The version, for `If-Match`. Format `"v<version>"`.
+      schema: { type: string, example: '"v4"' }
+
+  parameters:
+    ApiVersion:
+      name: X-Auth-Version
+      in: header
+      required: false
+      schema: { type: string, example: "2026-12-10" }
+      description: Pin the API version. Absent ⇒ your account default.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, format: uuid }
+      description: Same key + body within 24h returns the original result.
+    IntentId:
+      name: intent_id
+      in: path
+      required: true
+      schema: { type: string, example: int_Q7x }
+    ApprovalId:
+      name: approval_id
+      in: path
+      required: true
+      schema: { type: string, example: apr_2Ws }
+    IntentTypeName:
+      name: type
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$', example: payment.send }
+
+  responses:
+    BadRequest:
+      description: Invalid request (`invalid_request`; see `error.code`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Unauthorized:
+      description: Missing or invalid key/token.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: Credential lacks permission (`permission_error`), e.g. reveal with a client token, or self-approval.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Resource not found.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Conflict:
+      description: State conflict (`intent_terminal`, `grant_consumed`, `version_mismatch`, `approval_void`, `intent_not_sealed`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Gone:
+      description: The intent expired (`intent_expired`). Its payload is purged.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    PreconditionFailed:
+      description: Stale `If-Match` / `expected_version` (`version_conflict`). `error.current_version` is set.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    PayloadTooLarge:
+      description: Version over 32 KB, or the intent already has 100 versions (`payload_too_large` / `too_many_versions`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    RateLimited:
+      description: Too many requests.
+      headers:
+        Retry-After: { schema: { type: integer }, description: Seconds to wait. }
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ApiError:
+      description: Server error. Honor `fail_mode` on the client.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  schemas:
+    # ── shared with the gate spec ────────────────────────────────────────────
+    Risk: { $ref: './step-up-gate-openapi.yaml#/components/schemas/Risk' }
+    Method: { $ref: './step-up-gate-openapi.yaml#/components/schemas/Method' }
+    Challenge: { $ref: './step-up-gate-openapi.yaml#/components/schemas/Challenge' }
+    User: { $ref: './step-up-gate-openapi.yaml#/components/schemas/User' }
+    Context: { $ref: './step-up-gate-openapi.yaml#/components/schemas/Context' }
+
+    # ── intent types ─────────────────────────────────────────────────────────
+    FieldPolicy:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [string, integer, number, boolean, object, array] }
+        format:
+          type: string
+          enum: [text, money_minor, currency, account_ref, iban, email, phone, date, url]
+          description: Drives validation and display formatting. `iban` is validated (mod-97). Card numbers are never accepted.
+        bind: { type: boolean, default: false, description: Material. Hashed into `act`; any change invalidates grants and approvals. }
+        display: { type: boolean, default: false, description: Shown on the hosted challenge/approval page. }
+        sensitive: { type: boolean, default: false, description: "Redacted on read, never logged or sent in webhooks." }
+        required: { type: boolean, default: false, description: "Enforced at seal, not while drafting." }
+        label: { type: string, description: Display label. }
+        max_length: { type: integer }
+
+    IntentTypeTtl:
+      type: object
+      description: Seconds. Ranges per the spec §5.2.
+      properties:
+        idle: { type: integer, minimum: 60, maximum: 86400, default: 1800 }
+        absolute: { type: integer, minimum: 300, maximum: 604800, default: 86400 }
+        sealed: { type: integer, minimum: 60, maximum: 259200, default: 900 }
+        grant: { type: integer, minimum: 30, maximum: 3600, default: 300 }
+        payload_purge_after: { type: integer, minimum: 0, maximum: 2592000, default: 0 }
+
+    ApprovalRule:
+      type: object
+      required: [approvers]
+      properties:
+        approvers:
+          type: array
+          items: { type: string }
+          description: '`role:<name>` (matched against roles your server asserts) or `user:<id>`.'
+          example: ["role:finance_admin"]
+        required: { type: integer, minimum: 1, default: 1, description: Distinct approvals needed. }
+        allow_self: { type: boolean, default: false, description: Whether the intent's creator may approve it. }
+
+    IntentTypeInput:
+      type: object
+      required: [fields]
+      properties:
+        fields:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/FieldPolicy' }
+          description: Top-level payload fields. Nested paths use `object` fields with their own policy (v0.1 binds top-level fields only).
+        display_template:
+          type: string
+          description: Summary line for the hosted page. `{field}` placeholders, with formatters such as `|money:<currency_field>`. Sensitive fields render redacted.
+        mode: { type: string, enum: [enforce, advisory], default: enforce }
+        min_acr: { type: string, description: Floor on the step-up level for this type., example: "urn:x-auth:acr:l3" }
+        policy:
+          type: string
+          description: |
+            expr-lang expression evaluated at seal over `payload`, `risk`, `signals`, `actor`.
+            True ⇒ the decision is at least `approve` (when `approval` is set) or `challenge`.
+        approval: { $ref: '#/components/schemas/ApprovalRule' }
+        ttl: { $ref: '#/components/schemas/IntentTypeTtl' }
+        receipt_retention_days: { type: integer, minimum: 0, maximum: 2555, default: 90 }
+
+    IntentType:
+      allOf:
+        - $ref: '#/components/schemas/IntentTypeInput'
+        - type: object
+          required: [type, config_version, updated_at]
+          properties:
+            type: { type: string, example: payment.send }
+            config_version: { type: integer, example: 3 }
+            updated_at: { type: string, format: date-time }
+
+    # ── intents ──────────────────────────────────────────────────────────────
+    IntentStatus:
+      type: string
+      enum: [drafting, sealed, granted, consumed, blocked, expired, cancelled]
+      description: '`sealed` = waiting on a challenge or approval. Terminal: consumed, blocked, expired, cancelled.'
+
+    Actor:
+      type: string
+      pattern: '^(user|agent|staff|system):.+$'
+      example: "user:usr_abc"
+
+    IntentCreateRequest:
+      type: object
+      required: [type, user]
+      properties:
+        type: { type: string, example: payment.send }
+        user: { $ref: '#/components/schemas/User' }
+        payload:
+          type: object
+          additionalProperties: true
+          default: {}
+          description: Initial (possibly partial) payload, validated against the type's field policy.
+        context: { $ref: '#/components/schemas/Context' }
+        options:
+          type: object
+          properties:
+            idle_ttl: { type: integer, description: Override within the type's allowed range. }
+            absolute_ttl: { type: integer }
+            client_token: { type: boolean, default: false, description: Return an intent-scoped browser token. }
+            score_on_edit: { type: boolean, default: false, description: Return `risk` on every patch (costlier; default scores at seal). }
+        metadata:
+          type: object
+          maxProperties: 20
+          additionalProperties: { type: string, maxLength: 500 }
+          description: Your non-sensitive references (order id etc.). Stored in clear, kept on the receipt. Never put payload data here.
+
+    IntentSummary:
+      type: object
+      required: [id, type, status, version, sub, created_at, expires_at, payload_purged]
+      properties:
+        id: { type: string, example: int_Q7x }
+        type: { type: string }
+        status: { $ref: '#/components/schemas/IntentStatus' }
+        version: { type: integer }
+        sub: { type: string, description: The creating user's id. }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, description: The earliest applicable TTL deadline. }
+        payload_purged: { type: boolean }
+        degraded: { type: boolean, description: True if any stage ran under fail-open degradation. }
+        metadata: { type: object, additionalProperties: { type: string } }
+
+    Intent:
+      allOf:
+        - $ref: '#/components/schemas/IntentSummary'
+        - type: object
+          required: [hash, payload, redacted, config_version]
+          properties:
+            hash: { type: string, description: Hash of this version (chain link)., example: "sha256-b64u:9fKq" }
+            payload:
+              type: object
+              additionalProperties: true
+              description: Current version. Sensitive fields redacted unless revealed. Empty once purged.
+            redacted: { type: array, items: { type: string }, description: Field paths returned redacted. }
+            display: { type: string, description: The rendered `display_template`. }
+            config_version: { type: integer }
+            sealed_version: { type: integer, description: Present once sealed. }
+            act: { type: string, description: Present once sealed. }
+            decision: { type: string, enum: [allow, challenge, approve, block, advisory] }
+            risk: { $ref: '#/components/schemas/Risk' }
+            challenge: { $ref: '#/components/schemas/Challenge' }
+            approval: { $ref: '#/components/schemas/Approval' }
+            grant: { type: string, description: 'Secret-key callers only, while `status` is `granted`.' }
+            grant_id: { type: string }
+            client_token: { type: string, description: "Only on the `createIntent` response, when requested." }
+
+    BuildTelemetry:
+      type: object
+      description: Collected by the browser SDK. Reduced to signals server-side. The raw values are not stored.
+      properties:
+        device_token: { type: string }
+        client_ts: { type: string, format: date-time }
+        fields:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              input: { type: string, enum: [typed, pasted, autofill, programmatic] }
+              focus_ms: { type: integer, minimum: 0 }
+              edits: { type: integer, minimum: 0 }
+
+    IntentPatchEnvelope:
+      type: object
+      required: [patch]
+      properties:
+        patch:
+          type: object
+          additionalProperties: true
+          description: RFC 7396 merge patch of the payload (`null` deletes a field).
+        telemetry: { $ref: '#/components/schemas/BuildTelemetry' }
+
+    IntentPatchResponse:
+      type: object
+      required: [id, status, version, hash]
+      properties:
+        id: { type: string }
+        status: { $ref: '#/components/schemas/IntentStatus' }
+        version: { type: integer }
+        hash: { type: string }
+        voided:
+          type: [object, 'null']
+          description: Set when the edit hit a sealed/granted intent.
+          properties:
+            challenge_ids: { type: array, items: { type: string } }
+            approval_ids: { type: array, items: { type: string } }
+            grant_ids: { type: array, items: { type: string } }
+        risk: { $ref: '#/components/schemas/Risk' }
+
+    IntentLogEntry:
+      type: object
+      required: [kind, version, actor, source, at]
+      properties:
+        kind: { type: string, enum: [create, patch, seal, reveal, challenge, approve, reject, grant, consume, cancel, expire, purge] }
+        version: { type: integer }
+        hash: { type: string, description: Present on create/patch (the version hash). }
+        prev_hash: { type: [string, 'null'] }
+        actor: { $ref: '#/components/schemas/Actor' }
+        source: { type: string, enum: [browser, server, mcp, hosted, system] }
+        changed: { type: array, items: { type: string }, description: Field paths only. }
+        at: { type: string, format: date-time }
+
+    # ── seal ─────────────────────────────────────────────────────────────────
+    SealRequest:
+      type: object
+      required: [expected_version]
+      properties:
+        expected_version: { type: integer, description: "Must equal the current version, otherwise 412." }
+        context: { $ref: '#/components/schemas/Context' }
+        options:
+          type: object
+          properties:
+            allowed_methods: { type: array, items: { $ref: '#/components/schemas/Method' } }
+            return_url: { type: string, format: uri, description: Present ⇒ hosted challenge page. Absent ⇒ headless material. }
+            grant_ttl: { type: integer, description: "Seconds, within the type's `ttl.grant` range." }
+            fail_mode: { type: string, enum: [open, closed], description: Recorded on the receipt; SDK-side behaviour. }
+
+    SealBase:
+      type: object
+      required: [decision, version, act, risk]
+      properties:
+        version: { type: integer, description: The sealed version. }
+        act: { type: string }
+        risk: { $ref: '#/components/schemas/Risk' }
+
+    SealAllow:
+      allOf:
+        - $ref: '#/components/schemas/SealBase'
+        - type: object
+          required: [grant, grant_id]
+          properties:
+            decision: { type: string, const: allow }
+            grant: { type: string }
+            grant_id: { type: string }
+    SealChallenge:
+      allOf:
+        - $ref: '#/components/schemas/SealBase'
+        - type: object
+          required: [challenge]
+          properties:
+            decision: { type: string, const: challenge }
+            challenge: { $ref: '#/components/schemas/Challenge' }
+    SealApprove:
+      allOf:
+        - $ref: '#/components/schemas/SealBase'
+        - type: object
+          required: [approval]
+          properties:
+            decision: { type: string, const: approve }
+            approval: { $ref: '#/components/schemas/Approval' }
+            challenge:
+              $ref: '#/components/schemas/Challenge'
+              description: Present when the creator must also step up (min_acr) before the approval request is sent.
+    SealBlock:
+      allOf:
+        - $ref: '#/components/schemas/SealBase'
+        - type: object
+          required: [reason]
+          properties:
+            decision: { type: string, const: block }
+            reason: { type: string, example: risk_threshold_exceeded }
+    SealAdvisory:
+      allOf:
+        - $ref: '#/components/schemas/SealBase'
+        - type: object
+          required: [recommended, grant, grant_id]
+          properties:
+            decision: { type: string, const: advisory }
+            recommended: { type: string, enum: [allow, challenge, approve, block] }
+            grant: { type: string }
+            grant_id: { type: string }
+
+    SealResponse:
+      oneOf:
+        - $ref: '#/components/schemas/SealAllow'
+        - $ref: '#/components/schemas/SealChallenge'
+        - $ref: '#/components/schemas/SealApprove'
+        - $ref: '#/components/schemas/SealBlock'
+        - $ref: '#/components/schemas/SealAdvisory'
+      discriminator:
+        propertyName: decision
+        mapping:
+          allow: '#/components/schemas/SealAllow'
+          challenge: '#/components/schemas/SealChallenge'
+          approve: '#/components/schemas/SealApprove'
+          block: '#/components/schemas/SealBlock'
+          advisory: '#/components/schemas/SealAdvisory'
+
+    # ── approvals ────────────────────────────────────────────────────────────
+    ApprovalDecision:
+      type: object
+      required: [by, decision, at]
+      properties:
+        by: { type: string, description: Approver user id. }
+        decision: { type: string, enum: [approve, reject] }
+        acr: { type: string }
+        amr: { type: array, items: { type: string } }
+        at: { type: string, format: date-time }
+
+    Approval:
+      type: object
+      required: [id, intent_id, version, status, required, received, approvers, decisions, expires_at]
+      properties:
+        id: { type: string, example: apr_2Ws }
+        intent_id: { type: string }
+        version: { type: integer, description: The sealed version this approval is bound to. }
+        status: { type: string, enum: [pending, granted, rejected, void, expired] }
+        required: { type: integer }
+        received: { type: integer, description: Approvals recorded so far. }
+        approvers: { type: array, items: { type: string } }
+        decisions: { type: array, items: { $ref: '#/components/schemas/ApprovalDecision' } }
+        hosted_url: { type: string, format: uri, description: Send this to approvers. It renders the sealed version's display fields. }
+        expires_at: { type: string, format: date-time }
+
+    ApprovalDecideRequest:
+      type: object
+      required: [approver, decision, version]
+      properties:
+        approver:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            email: { type: string, format: email }
+            phone: { type: string, description: E.164; enables SMS-OTP step-up. }
+            roles: { type: array, items: { type: string }, description: Asserted by your server; matched against `role:` approvers. }
+        decision: { type: string, enum: [approve, reject] }
+        version: { type: integer, description: Must equal the approval's version. }
+        reason: { type: string, maxLength: 500, description: "Optional, kept on the receipt." }
+        context: { $ref: '#/components/schemas/Context' }
+        options:
+          type: object
+          properties:
+            allowed_methods: { type: array, items: { $ref: '#/components/schemas/Method' } }
+            return_url: { type: string, format: uri }
+
+    ApprovalChallengeRequired:
+      type: object
+      required: [status, challenge]
+      properties:
+        status: { type: string, const: challenge_required }
+        challenge: { $ref: '#/components/schemas/Challenge' }
+
+    ApprovalRecorded:
+      type: object
+      required: [status, approval]
+      properties:
+        status: { type: string, const: recorded }
+        approval: { $ref: '#/components/schemas/Approval' }
+
+    ApprovalDecideResponse:
+      oneOf:
+        - $ref: '#/components/schemas/ApprovalChallengeRequired'
+        - $ref: '#/components/schemas/ApprovalRecorded'
+      discriminator:
+        propertyName: status
+        mapping:
+          challenge_required: '#/components/schemas/ApprovalChallengeRequired'
+          recorded: '#/components/schemas/ApprovalRecorded'
+
+    # ── consume ──────────────────────────────────────────────────────────────
+    ConsumeRequest:
+      type: object
+      required: [grant]
+      properties:
+        grant: { type: string }
+        expected_version:
+          type: integer
+          description: Optional belt-and-braces check. Mismatch ⇒ 409 `version_mismatch`.
+
+    ConsumeResponse:
+      type: object
+      required: [status, intent_id, type, version, act, payload, sub, acr, amr, approvals, receipt]
+      properties:
+        status: { type: string, const: consumed }
+        intent_id: { type: string }
+        type: { type: string }
+        version: { type: integer }
+        act: { type: string }
+        payload:
+          type: object
+          additionalProperties: true
+          description: The sealed version, unredacted. **Execute from this.**
+        sub: { type: string }
+        acr: { type: string }
+        amr: { type: array, items: { type: string } }
+        approvals: { type: array, items: { $ref: '#/components/schemas/ApprovalDecision' } }
+        receipt: { type: string, description: Receipt JWT (see ReceiptClaims). }
+
+    # ── tokens (documentation of JWT claim sets) ─────────────────────────────
+    IntentGrantClaims:
+      type: object
+      description: |
+        Claims of an intent grant (ES256, `typ` = `x-auth-grant+jwt`). A superset of the gate grant.
+        Local JWKS verification proves "this version was approved". Only `consume` returns the payload.
+      required: [iss, sub, aud, act, act_type, intent_id, intent_ver, acr, amr, jti, iat, exp]
+      properties:
+        iss: { type: string, const: "https://api.x-auth.com" }
+        sub: { type: string }
+        aud: { type: string, description: Your project id. }
+        act: { type: string }
+        act_type: { type: string }
+        intent_id: { type: string }
+        intent_ver: { type: integer }
+        apr: { type: array, items: { type: string }, description: Approval ids satisfied. }
+        acr: { type: string }
+        amr: { type: array, items: { type: string } }
+        risk: { type: integer }
+        jti: { type: string }
+        iat: { type: integer }
+        exp: { type: integer }
+
+    ReceiptClaims:
+      type: object
+      required: [iss, aud, intent_id, type, sub, versions, final_status, degraded, iat]
+      properties:
+        iss: { type: string, const: "https://api.x-auth.com" }
+        aud: { type: string }
+        intent_id: { type: string }
+        type: { type: string }
+        sub: { type: string }
+        versions: { type: array, items: { type: string }, description: "The hash chain, v1..vN." }
+        sealed_version: { type: integer }
+        act: { type: string }
+        decision: { type: string, enum: [allow, challenge, approve, block, advisory] }
+        recommended: { type: string, description: Advisory mode only. }
+        final_status: { type: string, enum: [consumed, blocked, expired, cancelled] }
+        acr: { type: string }
+        amr: { type: array, items: { type: string } }
+        signals: { type: array, items: { type: string } }
+        approvals: { type: array, items: { $ref: '#/components/schemas/ApprovalDecision' } }
+        degraded: { type: boolean }
+        metadata: { type: object, additionalProperties: { type: string } }
+        created_at: { type: integer }
+        sealed_at: { type: integer }
+        consumed_at: { type: integer }
+        purged_at: { type: integer }
+        iat: { type: integer }
+
+    # ── webhooks & errors ────────────────────────────────────────────────────
+    IntentWebhookEvent:
+      type: object
+      required: [id, type, created, data]
+      properties:
+        id: { type: string }
+        type:
+          type: string
+          enum:
+            - intent.sealed
+            - intent.challenge.completed
+            - intent.approval.granted
+            - intent.approval.rejected
+            - intent.granted
+            - intent.consumed
+            - intent.expired
+            - intent.cancelled
+            - intent.purged
+        created: { type: string, format: date-time }
+        data:
+          type: object
+          required: [intent_id, intent_type, version, sub]
+          properties:
+            intent_id: { type: string }
+            intent_type: { type: string }
+            version: { type: integer }
+            act: { type: string }
+            sub: { type: string }
+            decision: { type: string }
+            challenge_id: { type: string }
+            approval_id: { type: string }
+            grant_id: { type: string, description: "The id only, never the grant." }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [type, message]
+          properties:
+            type:
+              type: string
+              enum:
+                - invalid_request
+                - authentication_error
+                - permission_error
+                - version_conflict
+                - intent_terminal
+                - intent_expired
+                - intent_not_sealed
+                - intent_not_terminal
+                - version_mismatch
+                - approval_void
+                - grant_consumed
+                - challenge_expired
+                - payload_too_large
+                - too_many_versions
+                - rate_limited
+                - api_error
+            code:
+              type: string
+              description: Finer reason, e.g. `pan_not_allowed`, `field_not_in_policy`, `required_field_missing`, `self_approval_forbidden`, `reveal_not_permitted`.
+            message: { type: string }
+            param: { type: string, description: "The offending field, when applicable." }
+            current_version: { type: integer, description: Set on `version_conflict`. }

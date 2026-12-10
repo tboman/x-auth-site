@@ -1,6 +1,7 @@
 # X-Auth Step-Up Gate API — draft spec
 
 **Status:** draft v0.1 (2026-07-08) · **Owner:** XentraNET
+**Repositioned 2026-12-10:** the gate is now the final stage of [Intent Flow Protection](intent-flow-protection-spec.md). `POST /v1/gate` remains as a one-shot intent.
 **Product:** an additive "gate" you call *before* a risky action. It scores the action's risk, challenges the user (passkey / SMS) when needed, and hands you a signed, action-bound proof to verify before you execute. It sits on top of your existing auth — no login migration.
 
 > One-line pitch: **"Fraud check + re-auth for the actions that lose money — one API call."**
